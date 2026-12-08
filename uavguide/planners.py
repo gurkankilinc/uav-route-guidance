@@ -17,6 +17,17 @@ from typing import Callable
 import numpy as np
 
 from .config import PlannerParams
+from .plan_types import (
+    PLANNERS,
+    PLANNER_META,
+    PlanContext,
+    PlanFn,
+    PlanOutcome,
+    PlannerInfo,
+    planners_by_family,
+    register_planner,
+    run_planner,
+)
 from .planner import GridMap, astar
 from .shortcut import los_shortcut
 from .simplify import douglas_peucker
@@ -24,18 +35,8 @@ from .theta_star import theta_star
 from .world import World
 
 
-@dataclass
-class PlanOutcome:
-    route: np.ndarray       # (N, 2), start..goal
-    expanded: int           # search nodes expanded
-    plan_ms: float          # wall-clock time of search + simplification
-
-
-PlanFn = Callable[[GridMap, World, tuple, tuple, PlannerParams], PlanOutcome]
-
-
 def _make(search, simplify: bool | str) -> PlanFn:
-    def run(grid, world, start, goal, params):
+    def run(grid, world, start, goal, params, ctx: PlanContext | None = None):
         t0 = time.perf_counter()
         res = search(grid, start, goal)
         route = res.path
@@ -52,13 +53,18 @@ def _make(search, simplify: bool | str) -> PlanFn:
     return run
 
 
-PLANNERS: dict[str, PlanFn] = {
-    "A*": _make(astar, False),
-    "A* + DP": _make(astar, True),
-    "A* + LOS": _make(astar, "los"),
-    "Theta*": _make(theta_star, False),
-    "Theta* + DP": _make(theta_star, True),
-}
+register_planner("A*", _make(astar, False), family="grid", description="8-connected A* with octile heuristic")
+register_planner("A* + DP", _make(astar, True), family="grid", description="A* + collision-aware Douglas-Peucker")
+register_planner("A* + LOS", _make(astar, "los"), family="grid", description="A* + line-of-sight string pulling")
+register_planner("Theta*", _make(theta_star, False), family="grid", description="Any-angle Theta* on inflated grid")
+register_planner("Theta* + DP", _make(theta_star, True), family="grid", description="Theta* + collision-aware Douglas-Peucker")
+
+
+def _register_builtin_extensions() -> None:
+    pass
+
+
+_register_builtin_extensions()
 
 
 def free_point(world: World, p, margin: float, extra: float = 3.0) -> np.ndarray:
