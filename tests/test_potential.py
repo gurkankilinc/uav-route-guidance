@@ -104,7 +104,7 @@ def test_unknown_method_is_rejected():
     tgt = MovingTarget(TargetParams(mode="fixed"), BOUNDS)
     sc = PursuitScenario(World(BOUNDS, []), tgt, VehicleState(30, 30, 0.0, 20.0))
     with pytest.raises(ValueError):
-        pursue(sc, "D* Lite")
+        pursue(sc, "NonexistentMethod")
 
 
 def test_vortex_gets_around_a_zone_on_the_line_of_sight():
