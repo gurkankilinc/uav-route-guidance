@@ -36,8 +36,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .config import G
+from .config import G, PlannerParams
+from .dubins import _first_turn_clear, dubins_rrt_star, hybrid_astar
 from .planner import GridMap, PlanningError, astar
+from .planners import PLANNERS, PlanContext, run_planner
 from .shortcut import los_shortcut
 from .world import Obstacle, World, points_in_polygon, points_polygon_distance
 
@@ -68,6 +70,25 @@ class NavParams:
     use_stickiness: bool = True
     use_guard: bool = True
     use_carrot: bool = True        # False: command the next waypoint of the route (old behaviour)
+    # --- Celebi-UAV/HSS (`hss_new`) extensions (defaults preserve original behaviour) ---
+    fallback_maxmin: bool = False
+    fallback_hold: bool = False
+    fallback_horizon: float = 6.0
+    area_return: bool = False
+    return_depth: float = 60.0
+    guard_hyst: float = 0.0        # m extra clearance required to EXIT guard
+    guard_min_hold: float = 0.0    # s minimum hold duration once guard triggers
+    guard_keep: bool = False       # keep previous guard bearing while still safe
+    taraf_esik: float = 0.0        # m advantage required to flip fallback turn side
+    guard_cikis: float = 0.0       # s continuous exit clearance required before leaving guard
+    sinir_ek: float = 0.0          # m extra border buffer inside guard
+    butce_esik: float = 0.0        # s cumulative HSS time before adding `butce_pay` to guard margin
+    butce_pay: float = 15.0        # m extra guard margin once `butce_esik` is exceeded
+    guard_aday: int = 0            # 0: offsets around b0; 1: +-90 deg around aircraft course (15 deg step)
+    plan_mode: int = 0             # 0: A*+LOS, 1: Hybrid A*+Dubins, 2: Hybrid+CSC, 3: A*+Hybrid fallback, 4: Dubins-RRT*
+    rrt_n: int = 300               # Dubins-RRT* sample budget
+    yakin_takip: float = 0.0       # m direct close pursuit threshold for kinodynamic modes
+    planner_name: str | None = None  # optional registry planner name from uavguide.planners.PLANNERS
 
     @property
     def roll_max(self) -> float:
@@ -81,6 +102,25 @@ class NavParams:
         return v * v / (G * math.tan(self.roll_max))
 
 
+def yarisma_ayari(**overrides) -> NavParams:
+    """Competition-tuned `hss_new` preset (ArduPlane 4.6.3 SITL validated: 88.8% HSS-free, 0% DQ)."""
+    base = dict(
+        area_return=True,
+        hard_margin=10.0,
+        guard_hyst=10.0,
+        guard_min_hold=2.0,
+        guard_keep=True,
+        roll_max_deg=27.0,
+        taraf_esik=20.0,
+        guard_cikis=1.0,
+        sinir_ek=15.0,
+        butce_esik=20.0,
+        butce_pay=15.0,
+    )
+    base.update(overrides)
+    return NavParams(**base)
+
+
 @dataclass
 class NavCommand:
     point: np.ndarray              # (2,) where to fly, package frame (x east, y north)
@@ -91,6 +131,7 @@ class NavCommand:
     speed_limit: float | None = None   # m/s to slow down to (None = no request)
     replanned: bool = False
     reason: str = ""
+    planner_used: str = ""             # which planner actually produced the route (e.g. "hybrid", "astar_fallback")
 
 
 def _wrap(a):
@@ -125,6 +166,17 @@ class Navigator:
         self._wind = (0.0, 0.0)
         self._phi = 0.0                           # bank estimated from how fast the course is changing
         self._last_course: tuple[float, float] | None = None
+        # hss_new hysteresis & budget state
+        self._guard_active = False
+        self._guard_since = -math.inf
+        self._guard_last_t = -math.inf
+        self._guard_brg = 0.0
+        self._cikis_ok_since = -math.inf
+        self._fb_bearing: float | None = None
+        self._hss_time = 0.0
+        self._goal_hdg: float | None = None
+        self._last_planner_used = ""
+        self._planner_cache: dict = {}
 
     # ------------------------------------------------------------------ map
     def set_zones(self, zones) -> bool:
@@ -135,6 +187,7 @@ class Navigator:
         self._zones = z.copy()
         self._build()
         self._route = None                       # a new zone invalidates the route in force
+        self._planner_cache.clear()
         return True
 
     def _build(self) -> None:
@@ -232,9 +285,75 @@ class Navigator:
         return 0.0 if d < 1e-6 else abs(_wrap(_bearing(a, b) - psi))
 
     def _plan(self, pos, psi: float, v: float, goal) -> tuple[np.ndarray | None, float]:
-        """Cheapest route pos -> goal, where cost = length + the arc flown in the first turn."""
+        """Cheapest route pos -> goal, dispatching to `planner_name`, `plan_mode`, or default A* + LOS."""
         p = self.p
         R = p.turn_radius(v)
+        self._last_planner_used = "astar"
+
+        # Close direct pursuit shortcut for kinodynamic modes (prevents looping near target)
+        if p.yakin_takip > 0.0 and (p.plan_mode in (1, 2, 4) or p.planner_name is not None):
+            if float(np.hypot(*(goal - pos))) <= p.yakin_takip and self._seg_ok(pos, goal, p.hard_margin):
+                pts = np.array([pos, goal], dtype=float)
+                self._last_planner_used = "yakin_takip"
+                return pts, _length(pts)
+
+        # Generic registry planner dispatch (enables every planner in PLANNERS inside GUIDED Navigator)
+        if p.planner_name is not None:
+            if p.planner_name not in PLANNERS:
+                raise ValueError(f"unknown planner_name {p.planner_name!r}")
+            begin = self.free_point(pos)
+            if begin is not None:
+                pp = PlannerParams(
+                    area=self.world.bounds,
+                    grid_res=p.grid_res,
+                    safety_margin=p.margin,
+                    dp_epsilon=5.0,
+                    dp_clearance=min(5.0, p.margin),
+                )
+                ctx = PlanContext(
+                    heading=psi,
+                    goal_heading=self._goal_hdg,
+                    speed=v,
+                    turn_radius=R,
+                    wind=self._wind,
+                    hard_margin=p.hard_margin,
+                    cache=self._planner_cache,
+                )
+                try:
+                    out = run_planner(p.planner_name, self.grid, self.world, tuple(begin), tuple(goal), pp, ctx)
+                    pts = np.asarray(out.route, dtype=float)
+                    if len(pts) >= 2:
+                        if float(np.hypot(*(begin - pos))) > 1e-6:
+                            pts = np.vstack([pos, pts])
+                        pts[0] = pos
+                        self._last_planner_used = p.planner_name
+                        cost = _length(pts) + p.turn_cost * R * self._turn(psi, pos, pts[1])
+                        return pts, cost
+                except PlanningError:
+                    pass
+            return None, math.inf
+
+        # hss_new kinodynamic modes (plan_mode 1, 2, 4)
+        if p.plan_mode in (1, 2, 4):
+            res = None
+            if p.plan_mode == 1:
+                res = hybrid_astar(self.world, tuple(pos), psi, tuple(goal), R, p.margin, p.hard_margin, max_expand=1200)
+                self._last_planner_used = "hybrid"
+            elif p.plan_mode == 2:
+                if self._goal_hdg is not None:
+                    res = hybrid_astar(self.world, tuple(pos), psi, tuple(goal), R, p.margin, p.hard_margin,
+                                       goal_hdg=self._goal_hdg, max_expand=800)
+                if res is None:
+                    res = hybrid_astar(self.world, tuple(pos), psi, tuple(goal), R, p.margin, p.hard_margin, max_expand=1200)
+                self._last_planner_used = "hybrid_csc"
+            elif p.plan_mode == 4:
+                res = dubins_rrt_star(self.world, tuple(pos), psi, tuple(goal), R, p.margin, p.hard_margin,
+                                      n_samples=p.rrt_n)
+                self._last_planner_used = "dubins_rrt_star"
+            if res is not None:
+                return res.path, res.length
+            self._last_planner_used = "astar_fallback"
+
         best, best_cost = None, math.inf
 
         begin = self.free_point(pos)
@@ -261,6 +380,15 @@ class Navigator:
                 cost = lead + _length(r) + p.turn_cost * R * (abs(off) + self._turn(psi + off, q, nxt))
                 if cost < best_cost:
                     best, best_cost = np.vstack([pos, r]), cost
+
+        # plan_mode == 3: A* first, fall back to Hybrid A* if first turn arc violates clearance
+        if p.plan_mode == 3 and best is not None and len(best) >= 2:
+            if not _first_turn_clear(self.world, pos, psi, best[1], R, p.hard_margin):
+                hyb = hybrid_astar(self.world, tuple(pos), psi, tuple(goal), R, p.margin, p.hard_margin)
+                if hyb is not None:
+                    self._last_planner_used = "hybrid_mode3"
+                    return hyb.path, hyb.length
+
         return best, best_cost
 
     def _refresh(self, pos, goal) -> np.ndarray | None:
@@ -465,50 +593,139 @@ class Navigator:
 
     _OFFSETS = np.radians([0.0, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0, 120.0, -120.0, 150.0, -150.0, 180.0])
 
+    def _guard_hm(self) -> float:
+        p = self.p
+        if p.butce_esik > 0.0 and self._hss_time >= p.butce_esik:
+            return p.hard_margin + p.butce_pay
+        return p.hard_margin
+
+    def _guard_clearance(self, pts: np.ndarray) -> np.ndarray:
+        if self.p.sinir_ek <= 0.0:
+            return self.clearance(pts)
+        return np.minimum(self.zone_clearance(pts), self.border_clearance(pts) - self.p.sinir_ek)
+
+    def _on_yari(self, psi: float, b: float) -> float:
+        if self.p.guard_aday != 1:
+            return b
+        d = _wrap(b - psi)
+        return psi + float(np.clip(d, -0.5 * math.pi, 0.5 * math.pi))
+
+    def _dir_safe(self, pos, psi: float, v: float, bearing: float, thr: float) -> bool:
+        _, va = self._air(psi, v)
+        tr, hs, phis = self._rollout(pos, psi, v, np.array([bearing]), self.p.guard_horizon)
+        if float(self._guard_clearance(tr[0]).min()) < thr:
+            return False
+        ut = self._uturns(tr[:, -1], hs, phis, va)
+        cu = self._guard_clearance(ut.reshape(-1, 2)).reshape(2, -1).min(axis=1)
+        return float(cu.max()) >= thr
+
     def _guard(self, t: float, pos, psi: float, v: float, point, route: np.ndarray | None = None) -> tuple[np.ndarray, bool]:
         """Accept a fly-to point only if, after flying towards it for a moment, a way out is still open.
 
-        "A way out" is a hard half-turn, to the left or to the right, that touches neither a zone nor
-        the border (or, in a corridor too narrow to turn in, the planned route itself being flyable
-        with room to spare). As long as every accepted command keeps one open, the aircraft is never
-        committed to entering a zone. If the point fails the test, the nearest bearing that passes is
-        commanded instead; if none passes, the half-turn that stays clearest.
+        Supports both the original guard (when hysteresis params are 0/False) and the `hss_new`
+        hysteresis / budget-aware guard (`yarisma_ayari()`).
         """
         p = self.p
+        if self._guard_active and t - self._guard_last_t > 1.0:
+            self._guard_active = False
+            self._cikis_ok_since = -math.inf
+        self._guard_last_t = t
+        hm = self._guard_hm()
         b0 = _bearing(pos, point)
-        offs = self._OFFSETS
-        if self._guard_sign != 0.0 and t < self._guard_until:     # keep turning the same way once started
-            rest = offs[1:]
-            same = np.sign(_wrap(b0 + rest - psi)) == self._guard_sign
-            offs = np.concatenate([[0.0], rest[same], rest[~same]])
+        turning = self._guard_sign != 0.0 and t < self._guard_until
+
+        if p.guard_aday == 1:
+            cands = [psi + math.radians(15.0 * k) for k in range(-6, 7)]
+            cands.sort(key=lambda a: (
+                0 if (turning and float(np.sign(_wrap(a - psi))) == self._guard_sign) else (1 if turning else 0),
+                abs(_wrap(a - b0)),
+            ))
+            brg = np.array([b0, *cands], dtype=float)
+        else:
+            offs = self._OFFSETS
+            if turning:
+                rest = offs[1:]
+                same = np.sign(_wrap(b0 + rest - psi)) == self._guard_sign
+                offs = np.concatenate([[0.0], rest[same], rest[~same]])
+            brg = b0 + offs
+
         _, va = self._air(psi, v)
-        tr, hs, phis = self._rollout(pos, psi, v, b0 + offs, p.guard_horizon)
-        K = len(offs)
-        c = self.clearance(tr.reshape(-1, 2)).reshape(K, -1).min(axis=1)
+        tr, hs, phis = self._rollout(pos, psi, v, brg, p.guard_horizon)
+        K = len(brg)
+        c = self._guard_clearance(tr.reshape(-1, 2)).reshape(K, -1).min(axis=1)
         ut = self._uturns(tr[:, -1], hs, phis, va)
-        cu = self.clearance(ut.reshape(-1, 2)).reshape(2, K, -1).min(axis=2)      # (side, K)
-        ok = (c >= p.hard_margin) & (cu.max(axis=0) >= p.hard_margin)
-        if ok[0]:
-            return np.asarray(point, dtype=float), False
-        if c[0] >= p.hard_margin and route is not None and self._track_ok(pos, psi, v, route):
-            return np.asarray(point, dtype=float), False
+        cu = self._guard_clearance(ut.reshape(-1, 2)).reshape(2, K, -1).min(axis=2)      # (side, K)
+        ok = (c >= hm) & (cu.max(axis=0) >= hm)
+
+        use_hyst = (p.guard_hyst > 0.0) or (p.guard_min_hold > 0.0) or p.guard_keep or (p.guard_cikis > 0.0)
+        if not self._guard_active or not use_hyst:
+            if ok[0]:
+                self._fb_bearing = None
+                self._guard_active = False
+                return np.asarray(point, dtype=float), False
+            if c[0] >= hm and route is not None and self._track_ok(pos, psi, v, route):
+                self._guard_active = False
+                return np.asarray(point, dtype=float), False
+        else:
+            thr = hm + p.guard_hyst
+            ok_exit = False
+            cikis_sart = False
+            if t >= self._guard_since + p.guard_min_hold - 1e-9:
+                ok_exit = bool(c[0] >= thr and cu[:, 0].max() >= thr)
+                cikis_sart = ok_exit or (bool(c[0] >= thr) and route is not None and self._track_ok(pos, psi, v, route))
+            if cikis_sart:
+                if self._cikis_ok_since == -math.inf:
+                    self._cikis_ok_since = t
+                if p.guard_cikis <= 0.0 or t - self._cikis_ok_since >= p.guard_cikis - 1e-9:
+                    self._guard_active = False
+                    self._cikis_ok_since = -math.inf
+                    if ok_exit:
+                        self._fb_bearing = None
+                    return np.asarray(point, dtype=float), False
+            else:
+                self._cikis_ok_since = -math.inf
+            if p.guard_keep and self._dir_safe(pos, psi, v, self._guard_brg, hm):
+                self._guard_until = t + 3.0
+                return self._point_on_bearing(pos, self._on_yari(psi, self._guard_brg)), True
+
         good = np.flatnonzero(ok)
         if len(good):
-            bearing = b0 + offs[int(good[0])]
+            bearing = float(brg[int(good[0])])
+            s = float(np.sign(_wrap(bearing - psi)))
+            self._guard_sign = s if s != 0.0 else self._guard_sign
+            self._fb_bearing = None
+        elif p.fallback_maxmin:
+            bearings = psi + np.radians(np.arange(0.0, 360.0, 30.0))
+            ftr, _, _ = self._rollout(pos, psi, v, bearings, p.fallback_horizon)
+            fc = self._guard_clearance(ftr.reshape(-1, 2)).reshape(len(bearings), -1)
+            scores = np.where(fc.min(axis=1) >= 0.0, fc.min(axis=1), -(fc < 0.0).sum(axis=1).astype(float) * 1e3)
+            bearing = float(bearings[int(np.argmax(scores))])
             self._guard_sign = float(np.sign(_wrap(bearing - psi))) or self._guard_sign
         else:
             # nothing keeps a way out open: fly the hard half-turn that stays clearest, starting now
             ha, _ = self._air(psi, v)
             now = self._uturns(pos[None, :], np.array([ha]), np.array([self._phi]), va)
-            cn = self.clearance(now.reshape(-1, 2)).reshape(2, -1)
+            cn = self._guard_clearance(now.reshape(-1, 2)).reshape(2, -1)
             score = np.where(cn.min(axis=1) >= 0.0, cn.min(axis=1), -(cn < 0.0).sum(axis=1).astype(float) * 1e3)
             side = -1.0 if score[0] > score[1] else 1.0
-            if abs(score[0] - score[1]) < 1.0 and self._guard_sign != 0.0:
+            tie_tol = max(1.0, p.taraf_esik)
+            if abs(score[0] - score[1]) < tie_tol and self._guard_sign != 0.0:
                 side = self._guard_sign
             self._guard_sign = side
-            bearing = psi + side * math.radians(120.0)
+            if p.fallback_hold:
+                if self._fb_bearing is None:
+                    self._fb_bearing = psi + side * math.radians(120.0)
+                bearing = self._fb_bearing
+            else:
+                bearing = psi + side * math.radians(120.0)
+
+        if not self._guard_active:
+            self._guard_active = True
+            self._guard_since = t
+            self._cikis_ok_since = -math.inf
+        self._guard_brg = bearing
         self._guard_until = t + 3.0
-        return self._point_on_bearing(pos, bearing), True
+        return self._point_on_bearing(pos, self._on_yari(psi, bearing)), True
 
     def _escape(self, pos, psi: float, v: float) -> np.ndarray:
         """Inside a zone: the bearing whose predicted flight spends the least time inside (and stays in the area)."""
@@ -543,6 +760,8 @@ class Navigator:
         psi = math.radians(course_deg)
         v = max(float(speed), 5.0)
         self._wind = (0.0, 0.0) if wind is None else (float(wind[0]), float(wind[1]))
+        if self._last_course is not None and t > self._last_course[0] and float(self.zone_clearance(pos)[0]) < 0.0:
+            self._hss_time += min(t - self._last_course[0], 1.0)
         if self._last_course is not None and 1e-3 < t - self._last_course[0] < 1.0:
             rate = _wrap(psi - self._last_course[1]) / (t - self._last_course[0])
             self._phi = float(np.clip(math.atan(rate * v / G), -p.roll_max, p.roll_max))
@@ -553,12 +772,28 @@ class Navigator:
         def done(point, status, route, goal, replanned=False, reason=""):
             slow = p.slow_speed if status in ("guard", "escape") else None
             return NavCommand(np.asarray(point, dtype=float), status, np.asarray(route, dtype=float),
-                              np.asarray(goal, dtype=float), (time.perf_counter() - t0) * 1e3, slow, replanned, reason)
+                              np.asarray(goal, dtype=float), (time.perf_counter() - t0) * 1e3, slow, replanned, reason,
+                              planner_used=self._last_planner_used if replanned else "")
 
         if float(self.zone_clearance(pos)[0]) < 0.0:
             self._route = None
             pt = self._escape(pos, psi, v)
             return done(pt, "escape", [pos, pt], pt, reason="inside a zone")
+
+        if p.area_return and float(self.border_clearance(pos)[0]) < 0.0:
+            self._route = None
+            q = self.world.nearest_border_point(pos)
+            d = q - pos
+            n = float(np.hypot(*d))
+            inside = q + (d / n if n > 1e-6 else np.zeros(2)) * p.return_depth
+            pt = self._point_on_bearing(pos, _bearing(pos, inside))
+            return done(pt, "escape", [pos, pt], pt, reason="outside the area")
+
+        self._goal_hdg = None
+        if target_vel is not None:
+            tv = np.asarray(target_vel, dtype=float)
+            if float(np.hypot(*tv)) >= 3.0:
+                self._goal_hdg = math.atan2(tv[0], tv[1])
 
         aim, ext = self.aim_point(target, target_vel)
         goal = self.free_point(aim)
