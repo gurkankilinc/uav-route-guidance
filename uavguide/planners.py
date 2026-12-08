@@ -61,7 +61,8 @@ register_planner("Theta* + DP", _make(theta_star, True), family="grid", descript
 
 
 def _register_builtin_extensions() -> None:
-    pass
+    from .dubins import register_hss_planners
+    register_hss_planners()
 
 
 _register_builtin_extensions()
