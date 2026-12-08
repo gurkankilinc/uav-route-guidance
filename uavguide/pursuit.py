@@ -50,8 +50,11 @@ class PursuitPolicy:
     # how far from ideal the link between the core and the aircraft is (defaults: ideal)
     control_rate_hz: float | None = None  # how often the core runs; None = every simulation tick (50 Hz)
     command_delay: float = 0.0           # s from computing a command to the aircraft acting on it
-    plan_latency: float = 0.0            # s a new route takes to compute; the old one is flown meanwhile
+    plan_latency: float | str = 0.0      # s (float) or "measured" (uses actual plan_ms / 1000)
     velocity_source: str = "true"        # "true" | "gnss" | "wind_est" | "air_only" (see make_velocity_source)
+    guidance_law: str = "L1"             # path-following guidance law
+    intercept_law: str = "trailing"      # target approach / intercept law
+    guard_mode: str = "rollout"          # "rollout" | "hyst" | "cbf"
 
 
 @dataclass
@@ -73,6 +76,7 @@ class PursuitLog:
     captured: bool = False
     capture_t: float = math.nan
     guard_time: float = 0.0    # s the look-ahead guard was overriding the steering
+    guard_switches: int = 0    # number of guard on/off transitions (chatter metric)
 
 
 def make_velocity_source(name: str, cfg: Config) -> VelocitySource:
@@ -106,7 +110,8 @@ def pursue(
     cfg = cfg or Config()
     policy = policy or PursuitPolicy()
     nav = Navigator(planner, cfg, replan_interval=policy.replan_interval, guard=policy.guard,
-                    plan_latency=policy.plan_latency)
+                    plan_latency=policy.plan_latency, guidance_law=policy.guidance_law,
+                    intercept_law=policy.intercept_law, guard_mode=policy.guard_mode)
     if recorder is not None:
         nav = recorder.wrap(nav)
     veh, app = cfg.vehicle, cfg.approach
@@ -143,6 +148,8 @@ def pursue(
     hold_start: float | None = None
     captured, capture_t = False, math.nan
     guard_ticks = 0
+    guard_switches = 0
+    prev_guard = False
 
     k = 0
     for k in range(n):
@@ -169,6 +176,9 @@ def pursue(
             c = in_flight.popleft()[1]
             roll_now, speed_now, xtrack_now, guard_now = c.roll, c.airspeed, c.xtrack_right, c.guard_active
         guard_ticks += guard_now
+        if guard_now != prev_guard:
+            guard_switches += 1
+            prev_guard = guard_now
 
         d = float(np.hypot(*(tp - s.pos)))
         T[k] = t; P[k] = s.pos; PSI[k] = s.psi; PHI[k] = s.phi; PHIC[k] = roll_now
@@ -191,4 +201,4 @@ def pursue(
         planner=planner, t=T[:m], pos=P[:m], psi=PSI[:m], phi=PHI[:m], phi_cmd=PHIC[:m],
         v=V[:m], v_cmd=VC[:m], target=TG[:m], dist=D[:m], xtrack_right=XT[:m],
         clearance=CL[:m], known=KN[:m], replans=events, captured=captured, capture_t=capture_t,
-        guard_time=guard_ticks * dt)
+        guard_time=guard_ticks * dt, guard_switches=guard_switches)

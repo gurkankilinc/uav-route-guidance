@@ -37,6 +37,8 @@ class Metrics:
     mean_abs_roll_deg: float
     track_rms_m: float             # rms(distance - d_follow) after the capture; nan if never caught
     guard_share: float = 0.0       # fraction of the flight the look-ahead guard was overriding the steering
+    control_effort: float = 0.0    # RMS roll-rate [deg/s], measures control smoothness
+    guard_switches: int = 0        # count of guard on/off transitions (chatter)
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -56,6 +58,12 @@ def compute_metrics(log: PursuitLog, scenario: PursuitScenario, cfg: Config | No
     if log.captured:
         after = log.t >= log.capture_t
         track = float(np.sqrt(np.mean((log.dist[after] - cfg.approach.d_follow) ** 2)))
+    dt_vec = np.diff(log.t)
+    if len(dt_vec) > 0:
+        dphi_dt = np.degrees(np.diff(log.phi)) / np.maximum(dt_vec, 1e-9)
+        effort = float(np.sqrt(np.mean(dphi_dt ** 2)))
+    else:
+        effort = 0.0
     return Metrics(
         planner=log.planner,
         captured=log.captured,
@@ -75,6 +83,8 @@ def compute_metrics(log: PursuitLog, scenario: PursuitScenario, cfg: Config | No
         mean_abs_roll_deg=float(np.degrees(np.mean(np.abs(log.phi)))),
         track_rms_m=track,
         guard_share=float(log.guard_time / max(float(log.t[-1]), cfg.sim.dt)) if len(log.t) else 0.0,
+        control_effort=effort,
+        guard_switches=int(getattr(log, "guard_switches", 0)),
     )
 
 

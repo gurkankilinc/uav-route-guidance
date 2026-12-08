@@ -18,8 +18,10 @@ import figures as F  # noqa: E402
 from i18n import TEXT  # noqa: E402
 from uavguide.compare import run_all, summarize  # noqa: E402
 from uavguide.config import Config, SimParams  # noqa: E402
+from uavguide.guidance_laws import GUIDANCE_LAWS, INTERCEPT_LAWS  # noqa: E402
 from uavguide.metrics import DEFAULT_WEIGHTS, outcome, rank  # noqa: E402
 from uavguide.pursuit import METHODS, PursuitPolicy  # noqa: E402
+from uavguide.reactive import GUARD_MODES  # noqa: E402
 from uavguide.scenarios import make_scenario  # noqa: E402
 from uavguide.world import Obstacle, World  # noqa: E402
 
@@ -62,9 +64,13 @@ with sb.expander(T("advanced")):
     st.caption(T("link_caption"))
     rate = st.select_slider(T("link_rate"), [5, 10, 20, 50], 50)
     delay = st.slider(T("link_delay"), 0.0, 1.0, 0.0, 0.1)
-    plan_latency = st.slider(T("link_plan"), 0.0, 1.0, 0.0, 0.1)
+    measured_lat = st.checkbox(T("link_measured"), False)
+    plan_latency = st.slider(T("link_plan"), 0.0, 1.0, 0.0, 0.1, disabled=measured_lat)
     vel_source = st.selectbox(T("link_source"), ["true", "gnss", "wind_est", "air_only"],
                               format_func=lambda k: T("source_" + k))
+    guidance_law = st.selectbox(T("guidance_law"), list(GUIDANCE_LAWS), index=0)
+    intercept_law = st.selectbox(T("intercept_law"), list(INTERCEPT_LAWS), index=0)
+    guard_mode = st.selectbox(T("guard_mode"), list(GUARD_MODES), index=0)
 
 run_clicked = sb.button(T("run"), type="primary", width="stretch")
 
@@ -75,7 +81,9 @@ cfg = replace(base_cfg, sim=SimParams(dt=base_cfg.sim.dt, t_max=float(t_max)),
                               dp_clearance=float(min(base_cfg.planner.dp_clearance, margin))))
 policy = PursuitPolicy(replan_interval=None if replan_mode == "once" else float(interval), guard=guard,
                        control_rate_hz=None if rate == 50 else float(rate), command_delay=float(delay),
-                       plan_latency=float(plan_latency), velocity_source=vel_source)
+                       plan_latency="measured" if measured_lat else float(plan_latency),
+                       velocity_source=vel_source, guidance_law=guidance_law,
+                       intercept_law=intercept_law, guard_mode=guard_mode)
 scenario_args = dict(zone_scale=float(zone_scale), n_zones=int(n_zones), target_mode=target_mode,
                      target_speed=float(target_speed), wind_speed=float(wind_speed),
                      wind_from_deg=float(wind_from), detect_radius=float(detect) if hidden else None)
@@ -92,7 +100,8 @@ obstacles = [Obstacle(float(r.x), float(r.y), max(float(r.r), 1.0))
 scenario = replace(base, world=World(base.world.bounds, obstacles))
 
 signature = (seed, tuple(sorted(scenario_args.items(), key=lambda kv: kv[0])), tuple(planners), replan_mode,
-             interval, guard, t_max, margin, rate, delay, plan_latency, vel_source,
+             interval, guard, t_max, margin, rate, delay, measured_lat, plan_latency, vel_source,
+             guidance_law, intercept_law, guard_mode,
              tuple((o.x, o.y, o.r) for o in obstacles))
 
 # ----------------------------------------------------------------------------- run

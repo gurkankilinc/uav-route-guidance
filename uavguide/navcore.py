@@ -33,16 +33,16 @@ from dataclasses import dataclass
 import numpy as np
 
 from .config import Config
-from .guidance import L1Guidance
+from .guidance_laws import GUIDANCE_LAWS, INTERCEPT_LAWS, InterceptComputer, make_guidance
 from .planner import GridMap, PlanningError
-from .planners import PLANNERS, free_point
+from .planners import PLANNERS, PlanContext, free_point, run_planner
 from .potential import FIELD_METHODS, PotentialField
-from .safety import ZoneGuard
+from .reactive import GUARD_MODES, REACTIVE_METHODS, make_guard
 from .target import approach_speed
 from .world import Obstacle, World
 
-# every method the core can run: route planners (L1 flies the route) and potential fields (no route)
-METHODS = list(PLANNERS) + list(FIELD_METHODS)
+# every method the core can run: route planners (guided along route) and reactive/potential controllers (no route)
+METHODS = list(PLANNERS) + list(FIELD_METHODS) + list(REACTIVE_METHODS)
 
 
 @dataclass(frozen=True)
@@ -103,24 +103,40 @@ class NavCommand:
 
 class Navigator:
     def __init__(self, method: str, cfg: Config | None = None, replan_interval: float | None = 1.0,
-                 guard: bool = True, plan_latency: float = 0.0):
-        if method not in METHODS:
+                 guard: bool = True, plan_latency: float | str = 0.0,
+                 guidance_law: str = "L1", intercept_law: str = "trailing",
+                 guard_mode: str = "rollout"):
+        if method not in PLANNERS and method not in FIELD_METHODS and method not in REACTIVE_METHODS:
             raise ValueError(f"unknown method {method!r}; choose from {METHODS}")
+        if isinstance(plan_latency, str) and plan_latency != "measured":
+            raise ValueError(f"plan_latency must be float >= 0 or 'measured', got {plan_latency!r}")
+        if guidance_law not in GUIDANCE_LAWS:
+            raise ValueError(f"unknown guidance_law {guidance_law!r}; choose from {list(GUIDANCE_LAWS)}")
+        if intercept_law not in INTERCEPT_LAWS:
+            raise ValueError(f"unknown intercept_law {intercept_law!r}; choose from {INTERCEPT_LAWS}")
+        if guard_mode not in GUARD_MODES:
+            raise ValueError(f"unknown guard_mode {guard_mode!r}; choose from {GUARD_MODES}")
         self.method = method
         self.cfg = cfg or Config()
         self.replan_interval = replan_interval
         self.use_guard = guard
-        self.plan_latency = plan_latency   # s between asking for a route and being able to fly it
+        self.plan_latency = plan_latency   # s (float) or "measured" (uses actual plan_ms / 1000)
+        self.guidance_law = guidance_law
+        self.intercept_law = intercept_law
+        self.guard_mode = guard_mode
         self._field_params = FIELD_METHODS.get(method)
+        self._reactive_cls = REACTIVE_METHODS.get(method)
+        self._is_reactive = (self._field_params is not None) or (self._reactive_cls is not None)
         self._plan = PLANNERS.get(method)
         self.reset()
 
     # ------------------------------------------------------------------ state
     def reset(self) -> None:
         cfg = self.cfg
-        self._l1 = L1Guidance(cfg.guidance, cfg.vehicle)
-        self._guard: ZoneGuard | None = None
-        self._field: PotentialField | None = None
+        self._l1 = make_guidance(self.guidance_law, cfg.guidance, cfg.vehicle)
+        self._intercept = InterceptComputer(self.intercept_law, cfg.vehicle, cfg.approach)
+        self._guard = None
+        self._field = None
         self._tick = 0
         self._guard_roll, self._guard_on = 0.0, False
         self._zones_key: tuple | None = None
@@ -131,6 +147,7 @@ class Navigator:
         self._last_plan_t = -math.inf
         self._pending: tuple[float, np.ndarray] | None = None   # (time it becomes usable, route)
         self._field_ms, self._field_n = 0.0, 0
+        self._planner_cache: dict = {}
 
     def _sync_zones(self, zones: NavZones) -> bool:
         """Rebuild the planning map when the known zones changed. True if they did (and it is not the first call)."""
@@ -140,22 +157,28 @@ class Navigator:
         first = self._zones_key is None
         self._zones_key = key
         pp = self.cfg.planner
-        if self._plan is not None:
+        if self._plan is not None or self.intercept_law in ("PN", "APN"):
             self._world = World(zones.bounds, [Obstacle(float(c[0]), float(c[1]), float(r))
                                                for c, r in zip(zones.centres, zones.radii)])
+        if self._plan is not None:
             self._grid = GridMap(self._world, pp.grid_res, pp.safety_margin)
+            self._planner_cache.clear()
         if self._field_params is not None and (self._field is None or self._field.bounds != zones.bounds):
             self._field = PotentialField(self._field_params, self.cfg.vehicle, pp.safety_margin, zones.bounds)
+        elif self._reactive_cls is not None and (self._field is None or self._field.bounds != zones.bounds):
+            self._field = self._reactive_cls(self.cfg.vehicle, pp.safety_margin, zones.bounds)
         g = self.cfg.guard
         if self._guard is None or self._guard.bounds != zones.bounds:
-            self._guard = ZoneGuard(self.cfg.vehicle, bounds=zones.bounds, margin=g.margin, release=g.release,
-                                    horizon=g.horizon)
+            self._guard = make_guard(self.guard_mode, self.cfg.vehicle, zones.bounds, g.margin, g.release, g.horizon)
         return not first
 
     # ------------------------------------------------------------------ steering
-    def _steer_field(self, st: NavState, aim, zones: NavZones, changed: bool):
+    def _steer_field(self, st: NavState, aim, zones: NavZones, changed: bool, wind_hat=(0.0, 0.0)):
         t0 = time.perf_counter()
-        roll = self._field.roll_command(st, st.ground_vel, aim, zones.centres, zones.radii)
+        if self._reactive_cls is not None:
+            roll = self._field.roll_command(st, st.ground_vel, aim, zones.centres, zones.radii, wind=wind_hat)
+        else:
+            roll = self._field.roll_command(st, st.ground_vel, aim, zones.centres, zones.radii)
         self._field_ms += (time.perf_counter() - t0) * 1e3
         self._field_n += 1
         event = None
@@ -167,7 +190,8 @@ class Navigator:
             self._field_ms, self._field_n, self._last_plan_t = 0.0, 0, st.t
         return roll, math.nan, event
 
-    def _steer_route(self, st: NavState, aim, changed: bool, dt: float):
+    def _steer_route(self, st: NavState, aim, changed: bool, dt: float,
+                     goal_heading: float | None = None, wind_hat=(0.0, 0.0)):
         pp = self.cfg.planner
         pos = st.pos
         if self._pending is not None and st.t >= self._pending[0] - 1e-9:
@@ -186,14 +210,26 @@ class Navigator:
         event = None
         if reason is not None:
             begin = free_point(self._world, pos, pp.safety_margin, 1.5 * pp.grid_res)
+            gv = np.asarray(st.ground_vel, dtype=float)
+            course = math.atan2(gv[0], gv[1]) if math.hypot(gv[0], gv[1]) > 0.5 else st.psi
+            ctx = PlanContext(
+                heading=course,
+                goal_heading=goal_heading,
+                speed=max(st.v, self.cfg.vehicle.v_stall),
+                turn_radius=self.cfg.vehicle.min_turn_radius(max(st.v, self.cfg.vehicle.v_stall)),
+                wind=(float(wind_hat[0]), float(wind_hat[1])),
+                hard_margin=min(self.cfg.guard.margin, pp.safety_margin),
+                cache=self._planner_cache,
+            )
             try:
-                out = self._plan(self._grid, self._world, tuple(begin), tuple(goal), pp)
+                out = run_planner(self.method, self._grid, self._world, tuple(begin), tuple(goal), pp, ctx)
                 route = out.route.copy()
                 if len(route) < 2:                     # start and goal in the same cell
                     route = np.vstack([route, route])
                 route[0] = pos                         # the leg starts where the aircraft is (was, if late)
-                if self.plan_latency > 0.0 and self.route is not None:
-                    self._pending = (st.t + self.plan_latency, route)   # keep flying the old route meanwhile
+                lat = out.plan_ms * 1e-3 if self.plan_latency == "measured" else float(self.plan_latency)
+                if lat > 0.0 and self.route is not None:
+                    self._pending = (st.t + lat, route)   # keep flying the old route meanwhile
                 else:
                     self.route, self.leg = route, 0
                 event = ReplanEvent(st.t, reason, True, route.copy(), out.plan_ms, out.expanded)
@@ -227,18 +263,25 @@ class Navigator:
         tp = np.asarray(target.pos, dtype=float)
         tv = np.asarray(target.vel, dtype=float)
         tspeed = float(np.hypot(*tv))
-        # aim d_follow behind the target, so the aircraft joins from behind instead of flying through it
-        aim = tp - tv / tspeed * app.d_follow if tspeed > 1e-6 else tp
         vel = np.asarray(st.ground_vel, dtype=float)
 
-        if self._field_params is not None:
-            roll, xtrack, event = self._steer_field(st, aim, zones, changed)
+        w_hat = vel - st.air_velocity()                # wind as the aircraft believes it
+        goal_hdg = math.atan2(tv[0], tv[1]) if tspeed >= 3.0 else None
+
+        los_clear = True
+        if self.intercept_law in ("PN", "APN"):
+            los_clear = self._world.segment_clear(st.pos, tp, cfg.planner.safety_margin)
+        aim, direct_roll = self._intercept.compute(st.t, st.pos, vel, tp, tv, los_clear=los_clear)
+
+        if self._is_reactive:
+            roll, xtrack, event = self._steer_field(st, aim, zones, changed, wind_hat=w_hat)
         else:
-            roll, xtrack, event = self._steer_route(st, aim, changed, dt)
+            roll, xtrack, event = self._steer_route(st, aim, changed, dt, goal_heading=goal_hdg, wind_hat=w_hat)
+        if direct_roll is not None:
+            roll = direct_roll
 
         d_vec = tp - st.pos
         d = float(np.hypot(*d_vec))
-        w_hat = vel - st.air_velocity()                # wind as the aircraft believes it
         nominal = tspeed if target.speed is None else target.speed
         g_des = approach_speed(d, nominal, veh, app)
         v_cmd = float(np.clip(g_des - float(w_hat @ (d_vec / max(d, 1e-6))), veh.v_stall, veh.v_max))
@@ -256,7 +299,7 @@ class Navigator:
                 v_cmd = min(v_cmd, slow)
         self._tick += 1
 
-        if self._field_params is None:
+        if not self._is_reactive:
             self._advance_leg(st)
         return NavCommand(roll=roll, airspeed=v_cmd, xtrack_right=xtrack,
                           guard_active=self.use_guard and self._guard_on, event=event)
