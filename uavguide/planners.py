@@ -64,11 +64,13 @@ def _register_builtin_extensions() -> None:
     from .dubins import register_hss_planners
     from .geom_planners import register_geom_planners
     from .grid_planners import register_grid_planners
+    from .kinodynamic import register_kinodynamic_planners
     from .sampling_planners import register_sampling_planners
     register_hss_planners()
     register_grid_planners()
     register_geom_planners()
     register_sampling_planners()
+    register_kinodynamic_planners()
 
 
 _register_builtin_extensions()
