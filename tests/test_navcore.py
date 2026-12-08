@@ -28,7 +28,7 @@ def fixed(x, y):
 
 def test_unknown_method_is_rejected():
     with pytest.raises(ValueError):
-        Navigator("RRT*")
+        Navigator("NonexistentPlanner")
 
 
 @pytest.mark.parametrize("method", METHODS)
